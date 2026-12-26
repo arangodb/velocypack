@@ -23,6 +23,8 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 #include <array>
+#include <bit>
+#include <cstring>
 #include <memory>
 #include <string_view>
 #include <unordered_set>
@@ -77,6 +79,84 @@ uint8_t determineArrayType(bool needIndexTable, ValueLength offsetSize) {
     type += 3;
   }
   return type;
+}
+
+template<typename T>
+void writeIndexEntries(
+    uint8_t* dst, std::vector<ValueLength>::const_iterator indexStart,
+    std::vector<ValueLength>::const_iterator indexEnd) noexcept {
+  for (auto it = indexStart; it != indexEnd; ++it) {
+    T const v = static_cast<T>(*it);
+    std::memcpy(dst, &v, sizeof(T));
+    dst += sizeof(T);
+  }
+}
+
+void writeIndexTable(uint8_t* dst,
+                     std::vector<ValueLength>::const_iterator indexStart,
+                     std::vector<ValueLength>::const_iterator indexEnd,
+                     unsigned int offsetSize) noexcept {
+  if constexpr (std::endian::native == std::endian::little) {
+    switch (offsetSize) {
+      case 1:
+        writeIndexEntries<uint8_t>(dst, indexStart, indexEnd);
+        break;
+      case 2:
+        writeIndexEntries<uint16_t>(dst, indexStart, indexEnd);
+        break;
+      case 4:
+        writeIndexEntries<uint32_t>(dst, indexStart, indexEnd);
+        break;
+      case 8:
+        writeIndexEntries<uint64_t>(dst, indexStart, indexEnd);
+        break;
+      default:
+        VELOCYPACK_ASSERT(false);
+        break;
+    }
+  } else {
+    for (auto it = indexStart; it != indexEnd; ++it) {
+      uint64_t x = *it;
+      for (unsigned int j = 0; j < offsetSize; ++j) {
+        *dst++ = static_cast<uint8_t>(x & 0xffU);
+        x >>= 8;
+      }
+    }
+  }
+}
+
+template<typename T>
+void storeTyped(uint8_t* dst, ValueLength value) noexcept {
+  T const v = static_cast<T>(value);
+  std::memcpy(dst, &v, sizeof(T));
+}
+
+void storeOffsetValue(uint8_t* dst, ValueLength value,
+                      unsigned int offsetSize) noexcept {
+  if constexpr (std::endian::native == std::endian::little) {
+    switch (offsetSize) {
+      case 1:
+        storeTyped<uint8_t>(dst, value);
+        break;
+      case 2:
+        storeTyped<uint16_t>(dst, value);
+        break;
+      case 4:
+        storeTyped<uint32_t>(dst, value);
+        break;
+      case 8:
+        storeTyped<uint64_t>(dst, value);
+        break;
+      default:
+        VELOCYPACK_ASSERT(false);
+        break;
+    }
+  } else {
+    for (unsigned int i = 0; i < offsetSize; ++i) {
+      *dst++ = static_cast<uint8_t>(value & 0xffU);
+      value >>= 8;
+    }
+  }
 }
 
 constexpr ValueLength linearAttributeUniquenessCutoff = 4;
@@ -636,13 +716,7 @@ Builder& Builder::closeArray(ValueLength pos,
     reserve(offsetSize * n + (offsetSize == 8 ? 8 : 0));
     ValueLength tableBase = _pos;
     advance(offsetSize * n);
-    for (std::size_t i = 0; i < n; i++) {
-      uint64_t x = indexStart[i];
-      for (std::size_t j = 0; j < offsetSize; j++) {
-        _start[tableBase + offsetSize * i + j] = x & 0xff;
-        x >>= 8;
-      }
-    }
+    ::writeIndexTable(_start + tableBase, indexStart, indexEnd, offsetSize);
   }
 
   // Finally fix the byte width at tthe end:
@@ -652,18 +726,10 @@ Builder& Builder::closeArray(ValueLength pos,
   }
 
   // Fix the byte length in the beginning:
-  ValueLength x = _pos - pos;
-  for (unsigned int i = 1; i <= offsetSize; i++) {
-    _start[pos + i] = x & 0xff;
-    x >>= 8;
-  }
+  ::storeOffsetValue(_start + pos + 1, _pos - pos, offsetSize);
 
   if (offsetSize < 8 && needNrSubs) {
-    x = n;
-    for (unsigned int i = offsetSize + 1; i <= 2 * offsetSize; i++) {
-      _start[pos + i] = x & 0xff;
-      x >>= 8;
-    }
+    ::storeOffsetValue(_start + pos + 1 + offsetSize, n, offsetSize);
   }
 
   // Now the array or object is complete, we pop a ValueLength
@@ -769,13 +835,7 @@ Builder& Builder::close() {
   if (n >= 2) {
     sortObjectIndex(_start + pos, indexStart, indexEnd);
   }
-  for (std::size_t i = 0; i < n; ++i) {
-    uint64_t x = indexStart[i];
-    for (std::size_t j = 0; j < offsetSize; ++j) {
-      _start[tableBase + offsetSize * i + j] = x & 0xff;
-      x >>= 8;
-    }
-  }
+  ::writeIndexTable(_start + tableBase, indexStart, indexEnd, offsetSize);
   // Finally fix the byte width in the type byte:
   if (offsetSize > 1) {
     if (offsetSize == 2) {
@@ -792,18 +852,10 @@ Builder& Builder::close() {
 
   // Fix the byte length in the beginning:
   ValueLength const byteLength = _pos - pos;
-  ValueLength x = byteLength;
-  for (unsigned int i = 1; i <= offsetSize; i++) {
-    _start[pos + i] = x & 0xff;
-    x >>= 8;
-  }
+  ::storeOffsetValue(_start + pos + 1, byteLength, offsetSize);
 
   if (offsetSize < 8) {
-    ValueLength x = n;
-    for (unsigned int i = offsetSize + 1; i <= 2 * offsetSize; i++) {
-      _start[pos + i] = x & 0xff;
-      x >>= 8;
-    }
+    ::storeOffsetValue(_start + pos + 1 + offsetSize, n, offsetSize);
   }
 
 #ifdef VELOCYPACK_DEBUG

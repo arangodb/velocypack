@@ -25,6 +25,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <cstdint>
 #include <memory>
@@ -671,14 +672,11 @@ class Builder {
 
   void addDouble(double v) {
     uint64_t dv;
-    ValueLength vSize = sizeof(double);
-    memcpy(&dv, &v, vSize);
-    reserve(1 + vSize);
-    appendByteUnchecked(0x1b);
-    for (uint64_t x = dv; vSize > 0; vSize--) {
-      appendByteUnchecked(x & 0xff);
-      x >>= 8;
-    }
+    std::memcpy(&dv, &v, sizeof(double));
+    reserve(1 + sizeof(double));
+    _start[_pos] = 0x1b;
+    storeUInt64(_start + _pos + 1, dv);
+    advance(1 + sizeof(double));
   }
 
   void addInt(int64_t v) {
@@ -983,56 +981,63 @@ class Builder {
 
   template<uint64_t n>
   void appendLengthUnchecked(ValueLength v) {
-    for (uint64_t i = 0; i < n; ++i) {
-      appendByteUnchecked(v & 0xff);
-      v >>= 8;
+    static_assert(n <= sizeof(ValueLength));
+    if constexpr (std::endian::native == std::endian::little) {
+      std::memcpy(_start + _pos, &v, static_cast<std::size_t>(n));
+      advance(static_cast<std::size_t>(n));
+    } else {
+      for (uint64_t i = 0; i < n; ++i) {
+        appendByteUnchecked(static_cast<uint8_t>(v & 0xffU));
+        v >>= 8;
+      }
     }
   }
 
   void appendUInt(uint64_t v, uint8_t base) {
+    unsigned const bits =
+        64U - static_cast<unsigned>(std::countl_zero(v | 1ULL));
+    uint8_t const vSize = static_cast<uint8_t>((bits + 7U) >> 3U);
     reserve(9);
-    ValueLength save = _pos;
-    advance(1);
-    uint8_t vSize = 0;
-    do {
-      vSize++;
-      appendByteUnchecked(static_cast<uint8_t>(v & 0xff));
-      v >>= 8;
-    } while (v != 0);
-    _start[save] = base + vSize;
+    if constexpr (std::endian::native == std::endian::little) {
+      _start[_pos] = static_cast<uint8_t>(base + vSize);
+      std::memcpy(_start + _pos + 1, &v, sizeof(uint64_t));
+      advance(1U + vSize);
+    } else {
+      appendByteUnchecked(static_cast<uint8_t>(base + vSize));
+      for (uint8_t i = 0; i < vSize; ++i) {
+        appendByteUnchecked(static_cast<uint8_t>(v & 0xffU));
+        v >>= 8;
+      }
+    }
   }
 
   // returns number of bytes required to store the value in 2s-complement
-  static inline uint8_t intLength(int64_t value) {
+  static inline uint8_t intLength(int64_t value) noexcept {
     if (value >= -0x80 && value <= 0x7f) {
       // shortcut for the common case
       return 1;
     }
-    uint64_t x = value >= 0 ? static_cast<uint64_t>(value)
-                            : static_cast<uint64_t>(-(value + 1));
-    uint8_t xSize = 0;
-    do {
-      xSize++;
-      x >>= 8;
-    } while (x >= 0x80);
-    return xSize + 1;
+    uint64_t const x = value >= 0 ? static_cast<uint64_t>(value)
+                                  : static_cast<uint64_t>(-(value + 1));
+    unsigned const bits = 64U - static_cast<unsigned>(std::countl_zero(x));
+    return static_cast<uint8_t>((bits + 8U) >> 3U);
   }
 
   void appendInt(int64_t v, uint8_t base) {
-    uint8_t vSize = intLength(v);
-    uint64_t x;
-    if (vSize == 8) {
-      x = toUInt64(v);
+    uint8_t const vSize = intLength(v);
+    uint64_t x = static_cast<uint64_t>(v);
+    if constexpr (std::endian::native == std::endian::little) {
+      reserve(9);
+      _start[_pos] = static_cast<uint8_t>(base + vSize);
+      std::memcpy(_start + _pos + 1, &x, sizeof(uint64_t));
+      advance(1U + vSize);
     } else {
-      int64_t shift = 1LL << (vSize * 8 - 1);  // will never overflow!
-      x = v >= 0 ? static_cast<uint64_t>(v)
-                 : static_cast<uint64_t>(v + shift) + shift;
-    }
-    reserve(1 + vSize);
-    appendByteUnchecked(base + vSize);
-    while (vSize-- > 0) {
-      appendByteUnchecked(x & 0xff);
-      x >>= 8;
+      reserve(1U + vSize);
+      appendByteUnchecked(static_cast<uint8_t>(base + vSize));
+      for (uint8_t i = 0; i < vSize; ++i) {
+        appendByteUnchecked(static_cast<uint8_t>(x & 0xffU));
+        x >>= 8;
+      }
     }
   }
 
