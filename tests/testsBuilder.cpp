@@ -4225,6 +4225,344 @@ TEST(BuilderTest, ScalarWritesMisalignedAndLocalBufferBoundary) {
   }
 }
 
+namespace {
+
+std::string makePaddedKey(std::size_t idx, std::size_t width) {
+  std::string num = std::to_string(idx);
+  std::string key = "k";
+  if (num.size() < width) {
+    key.append(width - num.size(), '0');
+  }
+  key.append(num);
+  return key;
+}
+
+}  // namespace
+
+TEST(BuilderTest, CloseArrayAndObjectOffsetThresholds) {
+  std::array<Options::PaddingBehavior, 3> const behaviors{{
+      Options::PaddingBehavior::UsePadding,
+      Options::PaddingBehavior::NoPadding,
+      Options::PaddingBehavior::Flexible,
+  }};
+
+  for (auto behavior : behaviors) {
+    Options options;
+    options.paddingBehavior = behavior;
+
+    // Small object (offsetSize == 1, head byte 0x0b)
+    {
+      constexpr std::size_t kCount = 12;
+      Builder b(&options);
+      b.openObject();
+      for (std::size_t i = 0; i < kCount; ++i) {
+        b.add(makePaddedKey(i, 2), Value(static_cast<uint64_t>(i * 3U + 1U)));
+      }
+      b.close();
+
+      Slice s = b.slice();
+      ASSERT_EQ(uint8_t{0x0b}, s.start()[0]);
+      ASSERT_LE(s.byteSize(), ValueLength{255});
+      ASSERT_EQ(ValueLength{kCount}, s.length());
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      for (std::size_t idx :
+           {std::size_t{0}, std::size_t{5}, std::size_t{11}}) {
+        ASSERT_EQ(static_cast<uint64_t>(idx * 3U + 1U),
+                  s.get(makePaddedKey(idx, 2)).getUInt());
+      }
+      std::size_t seen = 0;
+      for (auto const& pair : ObjectIterator(s, false)) {
+        ASSERT_EQ(makePaddedKey(seen, 2), pair.key.stringView());
+        ASSERT_EQ(static_cast<uint64_t>(seen * 3U + 1U), pair.value.getUInt());
+        ++seen;
+      }
+      ASSERT_EQ(kCount, seen);
+    }
+
+    // Object landing right below and right above the 255-byte threshold
+    {
+      std::size_t const padOverhead =
+          (behavior == Options::PaddingBehavior::UsePadding) ? 6U : 0U;
+      std::size_t const exactPadLen = 72U - padOverhead;
+      for (bool cross : {false, true}) {
+        std::size_t const strLen = exactPadLen + (cross ? 1U : 0U);
+        Builder b(&options);
+        b.openObject();
+        for (std::size_t i = 0; i < 29; ++i) {
+          b.add(makePaddedKey(i, 2), Value(static_cast<int64_t>(i % 9U)));
+        }
+        std::string const padVal(strLen, 'a');
+        b.add("pad", Value(padVal));
+        b.close();
+
+        Slice s = b.slice();
+        ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+        ASSERT_EQ(ValueLength{30}, s.length());
+        if (!cross) {
+          ASSERT_EQ(uint8_t{0x0b}, s.start()[0]);
+          ASSERT_EQ(ValueLength{255}, s.byteSize());
+        } else {
+          ASSERT_EQ(uint8_t{0x0c}, s.start()[0]);
+          ASSERT_GT(s.byteSize(), ValueLength{255});
+        }
+        ASSERT_EQ(0, s.get("k00").getInt());
+        ASSERT_EQ(static_cast<int64_t>(28U % 9U), s.get("k28").getInt());
+        ASSERT_EQ(padVal, s.get("pad").stringView());
+      }
+    }
+
+    // Medium object (offsetSize == 2, head byte 0x0c)
+    {
+      constexpr std::size_t kCount = 500;
+      Builder b(&options);
+      b.openObject();
+      for (std::size_t i = 0; i < kCount; ++i) {
+        b.add(makePaddedKey(i, 4), Value(static_cast<uint64_t>(i * 17U + 5U)));
+      }
+      b.close();
+
+      Slice s = b.slice();
+      ASSERT_EQ(uint8_t{0x0c}, s.start()[0]);
+      ASSERT_GT(s.byteSize(), ValueLength{255});
+      ASSERT_LE(s.byteSize(), ValueLength{65535});
+      ASSERT_EQ(ValueLength{kCount}, s.length());
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      for (std::size_t idx : {std::size_t{0}, std::size_t{123},
+                              std::size_t{250}, std::size_t{499}}) {
+        ASSERT_EQ(static_cast<uint64_t>(idx * 17U + 5U),
+                  s.get(makePaddedKey(idx, 4)).getUInt());
+      }
+      std::size_t seen = 0;
+      for (auto const& pair : ObjectIterator(s, false)) {
+        ASSERT_EQ(makePaddedKey(seen, 4), pair.key.stringView());
+        ASSERT_EQ(static_cast<uint64_t>(seen * 17U + 5U),
+                  pair.value.getUInt());
+        ++seen;
+      }
+      ASSERT_EQ(kCount, seen);
+    }
+
+    // Large object (offsetSize == 4, head byte 0x0d, > 65535 bytes)
+    {
+      constexpr std::size_t kCount = 5000;
+      Builder b(&options);
+      b.openObject();
+      for (std::size_t i = 0; i < kCount; ++i) {
+        b.add(makePaddedKey(i, 5), Value("val-" + std::to_string(i)));
+      }
+      b.close();
+
+      Slice s = b.slice();
+      ASSERT_EQ(uint8_t{0x0d}, s.start()[0]);
+      ASSERT_GT(s.byteSize(), ValueLength{65535});
+      ASSERT_EQ(ValueLength{kCount}, s.length());
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      for (std::size_t idx : {std::size_t{0}, std::size_t{1234},
+                              std::size_t{2500}, std::size_t{4999}}) {
+        ASSERT_EQ("val-" + std::to_string(idx),
+                  s.get(makePaddedKey(idx, 5)).stringView());
+      }
+      std::size_t seen = 0;
+      for (auto const& pair : ObjectIterator(s, false)) {
+        ASSERT_EQ(makePaddedKey(seen, 5), pair.key.stringView());
+        ASSERT_EQ("val-" + std::to_string(seen), pair.value.stringView());
+        ++seen;
+      }
+      ASSERT_EQ(kCount, seen);
+    }
+
+    // Indexed variable-width arrays (offsetSize == 1, 2, 4)
+    {
+      // 1-byte offset (0x06)
+      Builder b(&options);
+      b.openArray();
+      for (std::size_t i = 0; i < 10; ++i) {
+        if (i % 2 == 0) {
+          b.add(Value(std::string(3U + i, 's')));
+        } else {
+          b.add(Value(static_cast<int64_t>(i * 1000U) - 500));
+        }
+      }
+      b.close();
+      Slice s = b.slice();
+      ASSERT_EQ(uint8_t{0x06}, s.start()[0]);
+      ASSERT_LE(s.byteSize(), ValueLength{255});
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      ASSERT_EQ(ValueLength{10}, s.length());
+      ASSERT_EQ("sss", s.at(0).stringView());
+      ASSERT_EQ(4500, s.at(5).getInt());
+      ASSERT_EQ(8500, s.at(9).getInt());
+    }
+
+    {
+      // 2-byte offset (0x07)
+      constexpr std::size_t kCount = 60;
+      Builder b(&options);
+      b.openArray();
+      for (std::size_t i = 0; i < kCount; ++i) {
+        if (i % 3 == 0) {
+          b.add(Value(static_cast<int64_t>(i * 1000U)));
+        } else {
+          b.add(Value(std::string((i % 5U) * 12U + 3U, 'v')));
+        }
+      }
+      b.close();
+      Slice s = b.slice();
+      ASSERT_EQ(uint8_t{0x07}, s.start()[0]);
+      ASSERT_GT(s.byteSize(), ValueLength{255});
+      ASSERT_LE(s.byteSize(), ValueLength{65535});
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      ASSERT_EQ(ValueLength{kCount}, s.length());
+      ASSERT_EQ(0, s.at(0).getInt());
+      ASSERT_EQ(30000, s.at(kCount / 2).getInt());
+      ASSERT_EQ(std::string(51U, 'v'), s.at(kCount - 1).stringView());
+    }
+
+    {
+      // 4-byte offset (0x08, > 65535 bytes)
+      constexpr std::size_t kCount = 3000;
+      Builder b(&options);
+      b.openArray();
+      for (std::size_t i = 0; i < kCount; ++i) {
+        if (i % 5 == 0) {
+          b.add(Value(static_cast<int64_t>(i) * 100000LL));
+        } else {
+          b.add(Value(std::string(24U + (i % 15U), 'z')));
+        }
+      }
+      b.close();
+      Slice s = b.slice();
+      ASSERT_EQ(uint8_t{0x08}, s.start()[0]);
+      ASSERT_GT(s.byteSize(), ValueLength{65535});
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      ASSERT_EQ(ValueLength{kCount}, s.length());
+      ASSERT_EQ(0, s.at(0).getInt());
+      ASSERT_EQ(150000000LL, s.at(kCount / 2).getInt());
+      ASSERT_EQ(std::string(24U + ((kCount - 1) % 15U), 'z'),
+                s.at(kCount - 1).stringView());
+    }
+
+    // Fixed-width arrays without index table (0x02/0x03/0x04/0x05)
+    {
+      constexpr std::size_t kCount = 10;
+      Builder b(&options);
+      b.openArray();
+      for (std::size_t i = 0; i < kCount; ++i) {
+        b.add(Value(int64_t{3}));
+      }
+      b.close();
+      Slice s = b.slice();
+      uint8_t const expectedHead =
+          (behavior == Options::PaddingBehavior::UsePadding) ? 0x05 : 0x02;
+      ASSERT_EQ(expectedHead, s.start()[0]);
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      ASSERT_EQ(ValueLength{kCount}, s.length());
+      ASSERT_EQ(3, s.at(0).getInt());
+      ASSERT_EQ(3, s.at(kCount / 2).getInt());
+      ASSERT_EQ(3, s.at(kCount - 1).getInt());
+    }
+
+    {
+      constexpr std::size_t kCount = 40;
+      Builder b(&options);
+      b.openArray();
+      for (std::size_t i = 0; i < kCount; ++i) {
+        b.add(Value(2.5));
+      }
+      b.close();
+      Slice s = b.slice();
+      uint8_t const expectedHead =
+          (behavior == Options::PaddingBehavior::UsePadding) ? 0x05 : 0x03;
+      ASSERT_EQ(expectedHead, s.start()[0]);
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      ASSERT_EQ(ValueLength{kCount}, s.length());
+      ASSERT_DOUBLE_EQ(2.5, s.at(0).getDouble());
+      ASSERT_DOUBLE_EQ(2.5, s.at(kCount / 2).getDouble());
+      ASSERT_DOUBLE_EQ(2.5, s.at(kCount - 1).getDouble());
+    }
+
+    {
+      constexpr std::size_t kCount = 8000;
+      Builder b(&options);
+      b.openArray();
+      for (std::size_t i = 0; i < kCount; ++i) {
+        b.add(Value(-1.25));
+      }
+      b.close();
+      Slice s = b.slice();
+      uint8_t const expectedHead =
+          (behavior == Options::PaddingBehavior::UsePadding) ? 0x05 : 0x04;
+      ASSERT_EQ(expectedHead, s.start()[0]);
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      ASSERT_EQ(ValueLength{kCount}, s.length());
+      ASSERT_DOUBLE_EQ(-1.25, s.at(0).getDouble());
+      ASSERT_DOUBLE_EQ(-1.25, s.at(kCount / 2).getDouble());
+      ASSERT_DOUBLE_EQ(-1.25, s.at(kCount - 1).getDouble());
+    }
+  }
+}
+
+TEST(BuilderTest, NestedContainersMisalignedStarts) {
+  for (std::size_t pad = 0; pad < 8; ++pad) {
+    Builder b;
+    b.openArray();
+    std::string const padStr(pad, 'p');
+    b.add(Value(padStr));
+
+    // Nested 2-byte-offset object (30 keys with 12-byte values, > 256 bytes)
+    b.openObject();
+    for (std::size_t i = 0; i < 30; ++i) {
+      char const ch = static_cast<char>('a' + (i % 26U));
+      b.add(makePaddedKey(i, 2), Value(std::string(12U, ch)));
+    }
+    b.close();
+
+    // Nested 2-byte-offset variable array
+    b.openArray();
+    for (std::size_t i = 0; i < 30; ++i) {
+      if (i % 2 == 0) {
+        b.add(Value(std::string(10U + (i % 7U), 'x')));
+      } else {
+        b.add(Value(static_cast<int64_t>(i * 1000U)));
+      }
+    }
+    b.close();
+
+    b.close();
+
+    Slice s = b.slice();
+    ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+    ASSERT_TRUE(s.isArray());
+    ASSERT_EQ(ValueLength{3}, s.length());
+    ASSERT_EQ(padStr, s.at(0).stringView());
+
+    Slice nestedObj = s.at(1);
+    ASSERT_TRUE(nestedObj.isObject());
+    ASSERT_EQ(uint8_t{0x0c}, nestedObj.start()[0]);
+    ASSERT_GT(nestedObj.byteSize(), ValueLength{256});
+    ASSERT_EQ(ValueLength{30}, nestedObj.length());
+    for (std::size_t i = 0; i < 30; ++i) {
+      char const ch = static_cast<char>('a' + (i % 26U));
+      ASSERT_EQ(std::string(12U, ch),
+                nestedObj.get(makePaddedKey(i, 2)).stringView());
+    }
+
+    Slice nestedArr = s.at(2);
+    ASSERT_TRUE(nestedArr.isArray());
+    ASSERT_EQ(uint8_t{0x07}, nestedArr.start()[0]);
+    ASSERT_GT(nestedArr.byteSize(), ValueLength{256});
+    ASSERT_EQ(ValueLength{30}, nestedArr.length());
+    for (std::size_t i = 0; i < 30; ++i) {
+      if (i % 2 == 0) {
+        ASSERT_EQ(std::string(10U + (i % 7U), 'x'),
+                  nestedArr.at(i).stringView());
+      } else {
+        ASSERT_EQ(static_cast<int64_t>(i * 1000U), nestedArr.at(i).getInt());
+      }
+    }
+  }
+}
+
 int main(int argc, char* argv[]) {
   ::testing::InitGoogleTest(&argc, argv);
 
