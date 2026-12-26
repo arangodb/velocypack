@@ -6,6 +6,10 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION False)
 option(BuildBench "Build bench performance test suite" OFF)
 message(STATUS "VelocyPack building bench performance test suite: ${BuildBench}")
 
+option(BuildBuilderBench "Build Builder micro-benchmark suite" OFF)
+message(STATUS
+  "VelocyPack building Builder micro-benchmark suite: ${BuildBuilderBench}")
+
 option(BuildTools "Build support programs and tools" ON)
 message(STATUS "VelocyPack building support programs and tools: ${BuildTools}")
 
@@ -54,5 +58,10 @@ if(BuildBench)
   if(EnableSSE)
       target_compile_definitions(bench PRIVATE RAPIDJSON_SSE42)
   endif()
+endif()
+
+if(BuildBuilderBench)
+  add_executable(builder-bench builder-bench.cpp)
+  target_link_libraries(builder-bench PRIVATE velocypack)
 endif()
 
