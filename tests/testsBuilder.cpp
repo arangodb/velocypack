@@ -4335,8 +4335,7 @@ TEST(BuilderTest, CloseArrayAndObjectOffsetThresholds) {
       std::size_t seen = 0;
       for (auto const& pair : ObjectIterator(s, false)) {
         ASSERT_EQ(makePaddedKey(seen, 4), pair.key.stringView());
-        ASSERT_EQ(static_cast<uint64_t>(seen * 17U + 5U),
-                  pair.value.getUInt());
+        ASSERT_EQ(static_cast<uint64_t>(seen * 17U + 5U), pair.value.getUInt());
         ++seen;
       }
       ASSERT_EQ(kCount, seen);

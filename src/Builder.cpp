@@ -82,10 +82,9 @@ uint8_t determineArrayType(bool needIndexTable, ValueLength offsetSize) {
 }
 
 template<typename T>
-void writeIndexEntries(uint8_t* dst,
-                       std::vector<ValueLength>::const_iterator indexStart,
-                       std::vector<ValueLength>::const_iterator indexEnd)
-    noexcept {
+void writeIndexEntries(
+    uint8_t* dst, std::vector<ValueLength>::const_iterator indexStart,
+    std::vector<ValueLength>::const_iterator indexEnd) noexcept {
   for (auto it = indexStart; it != indexEnd; ++it) {
     T const v = static_cast<T>(*it);
     std::memcpy(dst, &v, sizeof(T));

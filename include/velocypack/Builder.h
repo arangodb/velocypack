@@ -994,7 +994,8 @@ class Builder {
   }
 
   void appendUInt(uint64_t v, uint8_t base) {
-    unsigned const bits = 64U - static_cast<unsigned>(std::countl_zero(v | 1ULL));
+    unsigned const bits =
+        64U - static_cast<unsigned>(std::countl_zero(v | 1ULL));
     uint8_t const vSize = static_cast<uint8_t>((bits + 7U) >> 3U);
     reserve(9);
     if constexpr (std::endian::native == std::endian::little) {
