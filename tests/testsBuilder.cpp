@@ -24,7 +24,10 @@
 ////////////////////////////////////////////////////////////////////////////////
 
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -3900,6 +3903,326 @@ TEST(BuilderTest, syntacticSugar) {
   ASSERT_TRUE(b.slice().get("name").isString());
   ASSERT_EQ("Gustav", b.slice().get("name").stringView());
   ASSERT_EQ("themachine", b.slice().get("type").stringView());
+}
+
+TEST(BuilderTest, AppendIntAllByteWidthBoundaries) {
+  struct Case {
+    int64_t value;
+    uint8_t expectedWidth;  // 0 means SmallInt
+  };
+
+  constexpr std::array<Case, 35> kCases{{
+      {-7, 1},
+      {-6, 0},
+      {0, 0},
+      {9, 0},
+      {10, 1},
+      {-0x81, 2},
+      {-0x80, 1},
+      {0x7f, 1},
+      {0x80, 2},
+      {-0x8001, 3},
+      {-0x8000, 2},
+      {0x7fff, 2},
+      {0x8000, 3},
+      {-0x800001, 4},
+      {-0x800000, 3},
+      {0x7fffff, 3},
+      {0x800000, 4},
+      {-0x80000001LL, 5},
+      {-0x80000000LL, 4},
+      {0x7fffffffLL, 4},
+      {0x80000000LL, 5},
+      {-0x8000000001LL, 6},
+      {-0x8000000000LL, 5},
+      {0x7fffffffffLL, 5},
+      {0x8000000000LL, 6},
+      {-0x800000000001LL, 7},
+      {-0x800000000000LL, 6},
+      {0x7fffffffffffLL, 6},
+      {0x800000000000LL, 7},
+      {-0x80000000000001LL, 8},
+      {-0x80000000000000LL, 7},
+      {0x7fffffffffffffLL, 7},
+      {0x80000000000000LL, 8},
+      {std::numeric_limits<int64_t>::min(), 8},
+      {std::numeric_limits<int64_t>::max(), 8},
+  }};
+
+  for (auto const& c : kCases) {
+    Builder b;
+    b.add(Value(c.value));
+    Slice s = b.slice();
+    if (c.expectedWidth == 0) {
+      ASSERT_EQ(ValueType::SmallInt, s.type());
+      ASSERT_EQ(ValueLength{1}, s.byteSize());
+      ASSERT_EQ(c.value, s.getInt());
+    } else {
+      ASSERT_EQ(ValueType::Int, s.type());
+      ASSERT_EQ(static_cast<uint8_t>(0x1fU + c.expectedWidth), s.start()[0]);
+      ASSERT_EQ(static_cast<ValueLength>(1U + c.expectedWidth), s.byteSize());
+      uint64_t const u = static_cast<uint64_t>(c.value);
+      for (uint8_t i = 0; i < c.expectedWidth; ++i) {
+        ASSERT_EQ(static_cast<uint8_t>((u >> (8U * i)) & 0xffU),
+                  s.start()[1U + i]);
+      }
+      ASSERT_EQ(c.value, s.getInt());
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+    }
+  }
+}
+
+TEST(BuilderTest, AppendUIntAllByteWidthBoundaries) {
+  struct Case {
+    uint64_t value;
+    uint8_t expectedWidth;  // 0 means SmallInt
+  };
+
+  constexpr std::array<Case, 19> kCases{{
+      {0ULL, 0},
+      {1ULL, 0},
+      {9ULL, 0},
+      {10ULL, 1},
+      {0xffULL, 1},
+      {0x100ULL, 2},
+      {0xffffULL, 2},
+      {0x10000ULL, 3},
+      {0xffffffULL, 3},
+      {0x1000000ULL, 4},
+      {0xffffffffULL, 4},
+      {0x100000000ULL, 5},
+      {0xffffffffffULL, 5},
+      {0x10000000000ULL, 6},
+      {0xffffffffffffULL, 6},
+      {0x1000000000000ULL, 7},
+      {0xffffffffffffffULL, 7},
+      {0x100000000000000ULL, 8},
+      {std::numeric_limits<uint64_t>::max(), 8},
+  }};
+
+  for (auto const& c : kCases) {
+    Builder b;
+    b.add(Value(c.value));
+    Slice s = b.slice();
+    if (c.expectedWidth == 0) {
+      ASSERT_EQ(ValueType::SmallInt, s.type());
+      ASSERT_EQ(ValueLength{1}, s.byteSize());
+      ASSERT_EQ(c.value, s.getUInt());
+    } else {
+      ASSERT_EQ(ValueType::UInt, s.type());
+      ASSERT_EQ(static_cast<uint8_t>(0x27U + c.expectedWidth), s.start()[0]);
+      ASSERT_EQ(static_cast<ValueLength>(1U + c.expectedWidth), s.byteSize());
+      for (uint8_t i = 0; i < c.expectedWidth; ++i) {
+        ASSERT_EQ(static_cast<uint8_t>((c.value >> (8U * i)) & 0xffU),
+                  s.start()[1U + i]);
+      }
+      ASSERT_EQ(c.value, s.getUInt());
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+    }
+  }
+
+  // ValuePair with ValueType::Binary calls appendUInt(0, 0xbf) directly.
+  {
+    Builder b;
+    b.add(ValuePair("", 0, ValueType::Binary));
+    Slice s = b.slice();
+    ASSERT_TRUE(s.isBinary());
+    ASSERT_EQ(ValueLength{2}, s.byteSize());
+    ASSERT_EQ(uint8_t{0xc0}, s.start()[0]);
+    ASSERT_EQ(uint8_t{0x00}, s.start()[1]);
+    ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+  }
+}
+
+TEST(BuilderTest, AddDoubleExactWireFormat) {
+  constexpr std::array<double, 10> kValues{{
+      0.0,
+      -0.0,
+      1.0,
+      -1.0,
+      3.141592653589793,
+      std::numeric_limits<double>::min(),
+      std::numeric_limits<double>::max(),
+      std::numeric_limits<double>::denorm_min(),
+      std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(),
+  }};
+
+  for (double v : kValues) {
+    Builder b;
+    b.add(Value(v));
+    Slice s = b.slice();
+    ASSERT_EQ(ValueType::Double, s.type());
+    ASSERT_EQ(uint8_t{0x1b}, s.start()[0]);
+    ASSERT_EQ(ValueLength{9}, s.byteSize());
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    for (std::size_t i = 0; i < sizeof(double); ++i) {
+      ASSERT_EQ(static_cast<uint8_t>((bits >> (8U * i)) & 0xffU),
+                s.start()[1U + i]);
+    }
+    double out = s.getDouble();
+    ASSERT_EQ(0, std::memcmp(&v, &out, sizeof(double)));
+    if (std::isfinite(v)) {
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+    }
+  }
+}
+
+TEST(BuilderTest, AppendLengthUncheckedCallersWireFormat) {
+  // n = 1 tag
+  {
+    Builder b;
+    b.addTagged(42, Value(1));
+    Slice s = b.slice();
+    ASSERT_TRUE(s.isTagged());
+    ASSERT_EQ(uint8_t{0xee}, s.start()[0]);
+    ASSERT_EQ(uint8_t{42}, s.start()[1]);
+    ASSERT_EQ(42ULL, s.getFirstTag());
+    ASSERT_EQ(1, s.value().getInt());
+    ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+  }
+
+  // n = 8 tag
+  {
+    constexpr uint64_t kTag = 0x123456789abcdef0ULL;
+    Builder b;
+    b.addTagged(kTag, Value(1));
+    Slice s = b.slice();
+    ASSERT_TRUE(s.isTagged());
+    ASSERT_EQ(uint8_t{0xef}, s.start()[0]);
+    for (std::size_t i = 0; i < 8; ++i) {
+      ASSERT_EQ(static_cast<uint8_t>((kTag >> (8U * i)) & 0xffU),
+                s.start()[1U + i]);
+    }
+    ASSERT_EQ(kTag, s.getFirstTag());
+    ASSERT_EQ(1, s.value().getInt());
+    ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+  }
+
+  // UTCDate (n = 8)
+  for (int64_t ts : {int64_t{-1000}, int64_t{1700000000000LL}}) {
+    Builder b;
+    b.add(Value(ts, ValueType::UTCDate));
+    Slice s = b.slice();
+    ASSERT_EQ(ValueType::UTCDate, s.type());
+    ASSERT_EQ(ValueLength{9}, s.byteSize());
+    ASSERT_EQ(uint8_t{0x1c}, s.start()[0]);
+    uint64_t const u = static_cast<uint64_t>(ts);
+    for (std::size_t i = 0; i < 8; ++i) {
+      ASSERT_EQ(static_cast<uint8_t>((u >> (8U * i)) & 0xffU),
+                s.start()[1U + i]);
+    }
+    ASSERT_EQ(ts, s.getUTCDate());
+    ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+  }
+
+  // Long string (n = 8)
+  {
+    std::string const str(200, 'a');
+    Builder b;
+    b.add(Value(str));
+    Slice s = b.slice();
+    ASSERT_TRUE(s.isString());
+    ASSERT_EQ(uint8_t{0xbf}, s.start()[0]);
+    ASSERT_EQ(ValueLength{1U + 8U + 200U}, s.byteSize());
+    constexpr uint64_t kLen = 200;
+    for (std::size_t i = 0; i < 8; ++i) {
+      ASSERT_EQ(static_cast<uint8_t>((kLen >> (8U * i)) & 0xffU),
+                s.start()[1U + i]);
+    }
+    ASSERT_EQ(str, s.stringView());
+    ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+  }
+}
+
+TEST(BuilderTest, ScalarWritesMisalignedAndLocalBufferBoundary) {
+  constexpr std::array<int64_t, 8> kInts{{
+      -7,
+      -0x8000,
+      -0x800000,
+      -0x80000000LL,
+      -0x8000000000LL,
+      -0x800000000000LL,
+      -0x80000000000000LL,
+      std::numeric_limits<int64_t>::min(),
+  }};
+  constexpr std::array<uint64_t, 8> kUInts{{
+      10ULL,
+      0x100ULL,
+      0x10000ULL,
+      0x1000000ULL,
+      0x100000000ULL,
+      0x10000000000ULL,
+      0x1000000000000ULL,
+      std::numeric_limits<uint64_t>::max(),
+  }};
+  constexpr std::array<double, 4> kDoubles{{
+      0.0,
+      -0.0,
+      3.141592653589793,
+      -1.5e100,
+  }};
+
+  for (std::size_t pad = 0; pad < 8; ++pad) {
+    Builder b;
+    b.openArray();
+    std::string const prefix(pad, 'x');
+    b.add(Value(prefix));
+    for (int64_t v : kInts) {
+      b.add(Value(v));
+    }
+    for (uint64_t v : kUInts) {
+      b.add(Value(v));
+    }
+    for (double v : kDoubles) {
+      b.add(Value(v));
+    }
+    b.close();
+
+    Slice s = b.slice();
+    ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+    ASSERT_TRUE(s.isArray());
+    ASSERT_EQ(1U + kInts.size() + kUInts.size() + kDoubles.size(), s.length());
+    ValueLength idx = 0;
+    ASSERT_EQ(prefix, s.at(idx++).stringView());
+    for (int64_t v : kInts) {
+      ASSERT_EQ(v, s.at(idx++).getInt());
+    }
+    for (uint64_t v : kUInts) {
+      ASSERT_EQ(v, s.at(idx++).getUInt());
+    }
+    for (double v : kDoubles) {
+      double out = s.at(idx++).getDouble();
+      ASSERT_EQ(0, std::memcmp(&v, &out, sizeof(double)));
+    }
+  }
+
+  for (std::size_t prefixLen = 175; prefixLen <= 195; ++prefixLen) {
+    Builder b;
+    b.openArray();
+    std::string const prefix(prefixLen, 'p');
+    b.add(Value(prefix));
+    b.add(Value(int64_t{42}));
+    b.add(Value(std::numeric_limits<int64_t>::min()));
+    b.add(Value(uint64_t{200}));
+    b.add(Value(std::numeric_limits<uint64_t>::max()));
+    b.add(Value(-3.5));
+    b.close();
+
+    Slice s = b.slice();
+    ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+    ASSERT_TRUE(s.isArray());
+    ASSERT_EQ(ValueLength{6}, s.length());
+    ASSERT_EQ(prefix, s.at(0).stringView());
+    ASSERT_EQ(42, s.at(1).getInt());
+    ASSERT_EQ(std::numeric_limits<int64_t>::min(), s.at(2).getInt());
+    ASSERT_EQ(200ULL, s.at(3).getUInt());
+    ASSERT_EQ(std::numeric_limits<uint64_t>::max(), s.at(4).getUInt());
+    double const expectedDouble = -3.5;
+    double const actualDouble = s.at(5).getDouble();
+    ASSERT_EQ(0, std::memcmp(&expectedDouble, &actualDouble, sizeof(double)));
+  }
 }
 
 int main(int argc, char* argv[]) {
