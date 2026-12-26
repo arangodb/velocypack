@@ -4424,7 +4424,7 @@ TEST(BuilderTest, CloseArrayAndObjectOffsetThresholds) {
       b.openArray();
       for (std::size_t i = 0; i < kCount; ++i) {
         if (i % 5 == 0) {
-          b.add(Value(static_cast<int64_t>(i) * 100000LL));
+          b.add(Value(static_cast<int64_t>(i) * int64_t{100000}));
         } else {
           b.add(Value(std::string(24U + (i % 15U), 'z')));
         }
@@ -4436,7 +4436,7 @@ TEST(BuilderTest, CloseArrayAndObjectOffsetThresholds) {
       ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
       ASSERT_EQ(ValueLength{kCount}, s.length());
       ASSERT_EQ(0, s.at(0).getInt());
-      ASSERT_EQ(150000000LL, s.at(kCount / 2).getInt());
+      ASSERT_EQ(int64_t{150000000}, s.at(kCount / 2).getInt());
       ASSERT_EQ(std::string(24U + ((kCount - 1) % 15U), 'z'),
                 s.at(kCount - 1).stringView());
     }
