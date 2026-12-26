@@ -4223,6 +4223,79 @@ TEST(BuilderTest, ScalarWritesMisalignedAndLocalBufferBoundary) {
     double const actualDouble = s.at(5).getDouble();
     ASSERT_EQ(0, std::memcmp(&expectedDouble, &actualDouble, sizeof(double)));
   }
+
+  // Two short strings (<= 126 bytes each) keep Buffer::_local[192] active
+  // up to _pos = 175..191 before the first scalar write crosses 192.
+  std::string const shortPrefixA(100, 'a');
+  for (std::size_t secondLen = 64; secondLen <= 80; ++secondLen) {
+    std::string const shortPrefixB(secondLen, 'b');
+    ValueLength const expectedPos =
+        ValueLength{111} + static_cast<ValueLength>(secondLen);
+
+    auto prepareLocalArray = [&](Builder& b) {
+      b.openArray();
+      b.add(Value(shortPrefixA));
+      b.add(Value(shortPrefixB));
+      ASSERT_EQ(expectedPos, b.buffer()->size());
+      ASSERT_TRUE(b.buffer()->usesLocalMemory());
+    };
+
+    auto verifyPrefixSlice = [&](Slice s, ValueLength len) {
+      ASSERT_TRUE(Validator().validate(s.start(), s.byteSize()));
+      ASSERT_TRUE(s.isArray());
+      ASSERT_EQ(len, s.length());
+      ASSERT_EQ(shortPrefixA, s.at(0).stringView());
+      ASSERT_EQ(shortPrefixB, s.at(1).stringView());
+    };
+
+    // 1. int64_t scalar first (followed by remaining scalar types)
+    {
+      Builder b;
+      prepareLocalArray(b);
+      b.add(Value(int64_t{42}));
+      b.add(Value(std::numeric_limits<int64_t>::min()));
+      b.add(Value(uint64_t{200}));
+      b.add(Value(std::numeric_limits<uint64_t>::max()));
+      b.add(Value(-3.5));
+      b.close();
+
+      Slice s = b.slice();
+      verifyPrefixSlice(s, ValueLength{7});
+      ASSERT_EQ(int64_t{42}, s.at(2).getInt());
+      ASSERT_EQ(std::numeric_limits<int64_t>::min(), s.at(3).getInt());
+      ASSERT_EQ(uint64_t{200}, s.at(4).getUInt());
+      ASSERT_EQ(std::numeric_limits<uint64_t>::max(), s.at(5).getUInt());
+      double const expectedDouble = -3.5;
+      double const actualDouble = s.at(6).getDouble();
+      ASSERT_EQ(0, std::memcmp(&expectedDouble, &actualDouble, sizeof(double)));
+    }
+
+    // 2. uint64_t scalar first (triggers reserve(9) in appendUInt)
+    {
+      Builder b;
+      prepareLocalArray(b);
+      b.add(Value(uint64_t{200}));
+      b.close();
+
+      Slice s = b.slice();
+      verifyPrefixSlice(s, ValueLength{3});
+      ASSERT_EQ(uint64_t{200}, s.at(2).getUInt());
+    }
+
+    // 3. double scalar first (triggers reserve(9) in addDouble)
+    {
+      Builder b;
+      prepareLocalArray(b);
+      b.add(Value(-3.5));
+      b.close();
+
+      Slice s = b.slice();
+      verifyPrefixSlice(s, ValueLength{3});
+      double const expectedDouble = -3.5;
+      double const actualDouble = s.at(2).getDouble();
+      ASSERT_EQ(0, std::memcmp(&expectedDouble, &actualDouble, sizeof(double)));
+    }
+  }
 }
 
 namespace {
