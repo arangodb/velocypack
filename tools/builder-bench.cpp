@@ -32,8 +32,10 @@
 #include <cstdio>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "velocypack/vpack.h"
@@ -125,7 +127,10 @@ bool parseArgs(int argc, char* argv[], CliOptions& opts) {
         return false;
       }
     } else if (arg.starts_with("--min-ms=")) {
-      if (!parsePositiveSizeT(arg.substr(9), opts.minMs)) {
+      constexpr auto kMaxMinMs = static_cast<std::size_t>(
+          std::numeric_limits<int64_t>::max() / 1'000'000LL);
+      if (!parsePositiveSizeT(arg.substr(9), opts.minMs) ||
+          opts.minMs > kMaxMinMs) {
         std::cerr << "Invalid --min-ms value: " << arg.substr(9) << "\n";
         return false;
       }
@@ -143,9 +148,18 @@ bool parseArgs(int argc, char* argv[], CliOptions& opts) {
 
 std::vector<int64_t> makeInt64Mixed(std::size_t count) {
   // Span SmallInt (-6..9) and 1-, 2-, 4-, and 8-byte signed widths.
-  static constexpr std::array<int64_t, 10> kPattern = {
-      0,     5,      -4,           100,           -100,
-      25000, -25000, 1000000000LL, -1000000000LL, 5000000000000LL,
+  static constexpr std::array<int64_t, 11> kPattern = {
+      0,
+      5,
+      -4,
+      100,
+      -100,
+      25000,
+      -25000,
+      1000000000LL,
+      -1000000000LL,
+      5000000000000000000LL,
+      -5000000000000000000LL,
   };
   std::vector<int64_t> out;
   out.reserve(count);
@@ -163,7 +177,7 @@ std::vector<int64_t> makeInt64Mixed(std::size_t count) {
 
 std::vector<uint64_t> makeUInt64Mixed(std::size_t count) {
   static constexpr std::array<uint64_t, 5> kPattern = {
-      3ULL, 200ULL, 50000ULL, 3000000000ULL, 9000000000000ULL,
+      3ULL, 200ULL, 50000ULL, 3000000000ULL, 9000000000000000000ULL,
   };
   std::vector<uint64_t> out;
   out.reserve(count);
@@ -302,8 +316,11 @@ bool runBenchmark(std::string_view name, uint8_t expectedHead,
     } else {
       double const ratio =
           static_cast<double>(minNs) / static_cast<double>(elapsedNs);
-      auto const scaled = static_cast<std::size_t>(
-          std::ceil(static_cast<double>(iters) * ratio * 1.1));
+      double const rawScaled =
+          std::ceil(static_cast<double>(iters) * ratio * 1.1);
+      double const clampedScaled =
+          std::min(rawScaled, static_cast<double>(kMaxIters));
+      auto const scaled = static_cast<std::size_t>(clampedScaled);
       std::size_t const next =
           std::max(iters * 2, std::min(scaled, iters * 16));
       iters = std::min(kMaxIters, next);
